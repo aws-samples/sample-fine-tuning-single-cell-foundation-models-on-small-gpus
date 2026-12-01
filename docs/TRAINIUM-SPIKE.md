@@ -1,16 +1,17 @@
 # Trainium feasibility spike (design)
 
 Status: spike run on 2026-11-30. Path B works (see "Results"). The sections after "Results"
-are the original plan, kept as written except where marked. Prices are EC2 on-demand list
-prices; SageMaker prices were not checked.
+are the original plan, kept as written except where marked. Costs use SageMaker on-demand
+training prices in us-east-1 from the AWS price list published 2026-11-30: $0.736/h for
+`ml.g4dn.xlarge` and $1.54/h for `ml.trn1.2xlarge`.
 
 ## Results
 
 Short version: Geneformer V1-10M fine-tunes on Trainium with our `transformers` 5.x pin and
 no model changes, once attention is set to `eager`. Accuracy matches the T4 run to within one
-validation cell. On one NeuronCore a step is 1.9x faster than on a T4, but at EC2 list prices
-it costs about 1.4x more per cell trained. With both NeuronCores (data parallel) throughput is
-3.4x the T4 and cost per cell about 0.74x the T4. With as many optimizer steps as the T4 run,
+validation cell. On one NeuronCore a step is 1.9x faster than on a T4, but it costs about
+1.12x more per cell trained. With both NeuronCores (data parallel) throughput is 3.4x the T4
+and cost per cell about 0.61x the T4. With as many optimizer steps as the T4 run,
 the 2-core run reaches 92.78% (it sees twice the cells per step). Each job also pays about six
 minutes of compile.
 
@@ -41,8 +42,10 @@ Noise floor: two identical T4 runs (same image, data and seed) differ by one val
 the second T4 run, so the T4-to-Trainium gap is within T4's own run-to-run variation. Two runs
 is a small sample; a different seed would vary more.
 
-Cost per 1,000 cells at steady state, EC2 list prices ($0.526/h g4dn.xlarge, $1.34/h
-trn1.2xlarge): T4 $0.0096, Trainium on one core $0.0131, Trainium on two cores $0.0071.
+Cost per 1,000 cells at steady state: T4 $0.0135, Trainium on one core $0.0150, Trainium on
+two cores $0.0082. Including each job's fixed start-up (about 4 minutes billable on the T4 and
+15 minutes on Trainium with two cores), Trainium finishes sooner beyond about 14,000 cells per
+job and costs less beyond about 62,000; the README's Trainium section has the worked figures.
 Two cores give 1.83x the throughput of one (52.2 vs 28.5 cells/s; the per-step all-reduce costs
 about 0.03 s). Compile time is not counted here and does not shrink with two cores: one process
 compiles each graph and the other reuses it from the local compile cache.
@@ -53,7 +56,7 @@ Against the success criteria:
 |---|---|
 | Trains without model changes | Met: only device, fixed padding and `attn_implementation="eager"` |
 | Accuracy within 1 point of T4 | Met: 0.38 point (one cell), the same as T4's own run-to-run gap; loss curves track |
-| Steady cost per cell no worse than T4 | Not met on one core (about 1.4x). Met on two cores (about 0.74x), with accuracy at equal optimizer steps of 92.78% |
+| Steady cost per cell no worse than T4 | Not met on one core (about 1.12x). Met on two cores (about 0.61x), with accuracy at equal optimizer steps of 92.78% |
 
 ### What we found on the way
 
@@ -90,8 +93,9 @@ Against the success criteria:
 
 ### Spend
 
-About 110 billable minutes across all spike jobs (T4 and Trainium, including the failed and
-stopped ones), roughly $1.50 at EC2 list prices. The design budget was $25.
+About 130 billable minutes across all spike jobs, including the failed and stopped ones: 26
+minutes of T4 (about $0.32) and 104 minutes of Trainium (about $2.67), roughly $3.00 in all.
+The design budget was $25.
 
 ### Account changes made for the spike (reverted 2026-12-01)
 
@@ -138,8 +142,8 @@ Neuron SDK 2.31 supports torch up to 2.9.1 (per PR 1127).
 ## Hardware and cost
 
 - `ml.trn1.2xlarge`: 1 Trainium chip, 2 NeuronCores, 32 GB accelerator memory
-  (16 GB per core), 8 vCPU. EC2 on-demand is about $1.34/h. The SageMaker price is
-  unverified; read it from the pricing page before the first run.
+  (16 GB per core), 8 vCPU. SageMaker on-demand training is $1.54/h in us-east-1 (price list
+  of 2026-11-30); EC2 on-demand is about $1.34/h.
 - Account quota for `ml.trn1.2xlarge` training jobs is 1. Spikes run one at a time.
 - Budget: the existing `scfm-budget` ($500/month SageMaker) applies. Spike target: under
   $25 total, stop at $40.
@@ -277,8 +281,8 @@ line, so no further fixes will arrive.
 - Why does SDPA attention give NaN on Neuron?
 - Does fixed 2048 padding change accuracy versus per-batch padding on the same data? (Both spike
   runs used fixed padding; the shipped GPU pipeline pads per batch.)
-- What are the SageMaker prices for `ml.trn1.2xlarge` and `ml.g4dn.xlarge`? The cost
-  comparison above uses EC2 list prices. (Answered: the Neuron DLC is
+- ~~What are the SageMaker prices for `ml.trn1.2xlarge` and `ml.g4dn.xlarge`?~~ $1.54/h and
+  $0.736/h in us-east-1 (price list of 2026-11-30). (Also answered: the Neuron DLC is
   `pytorch-training-neuronx:2.9.0-neuronx-py312-sdk2.30.0-ubuntu24.04`, Neuron SDK 2.30.0.)
 - ~~Does a 2-core data-parallel run scale?~~ Yes: 1.83x one core, and 92.78% after 200 steps
   at global batch 16. Equal-cells accuracy at a learning rate tuned for batch 16 was not run.

@@ -603,7 +603,7 @@ checked against a pinned SHA-256. Threat status: [`docs/security/threat-mitigati
 |---|---|---|---|---|
 | V1-10M | 10M | 2048 | `ml.g4dn.xlarge` | T4 16 GB |
 | V2-104M | 104M | 4096 | `ml.g5.xlarge` | A10G 24 GB |
-| V2-316M | 316M | 4096 | `ml.p4d.24xlarge` | A100 80 GB |
+| V2-316M | 316M | 4096 | `ml.p4d.24xlarge` | 8 × A100 40 GB |
 
 Add `--use-spot` for managed spot instances (cheaper; the launcher sets `max_wait`).
 A V1-10M PBMC3k run on `ml.g4dn.xlarge` costs roughly **$0.20** (~16 billable minutes).
@@ -715,9 +715,9 @@ security notes.
 
 - **Faster training steps.** With both NeuronCores (data parallel), a `ml.trn1.2xlarge` trains
   about **3.4x as many cells per second** as a T4 (`ml.g4dn.xlarge`).
-- **Lower cost per cell trained**, once a run is long enough: about **0.74x** the T4's cost per
-  cell at EC2 on-demand list prices. SageMaker training prices differ from EC2's; check the
-  prices in your Region.
+- **Lower cost per cell trained**, once a run is long enough: about **0.61x** the T4's cost per
+  cell at SageMaker on-demand training prices. See
+  [Cost compared with NVIDIA GPUs](#cost-compared-with-nvidia-gpus).
 - **The same accuracy.** On the same data, split and seed, the Trainium model matches the T4
   model to within one validation cell, which is also how much two identical T4 runs differ.
 - **Another accelerator pool.** Trainium capacity is separate from GPU capacity, so it is a
@@ -725,25 +725,71 @@ security notes.
 
 The catch is a fixed start-up cost. Neuron compiles the model before the first step (about
 3.5 minutes) and compiles each new input shape, about 6 minutes per job in all, and its
-training image is about 15 GB. From the measurements below, Trainium finishes sooner once a run
-trains more than roughly 8,000 cells, and costs less beyond roughly 50,000 cells (at the list
-prices above). These break-even points are estimates from short runs. A full 10-epoch PBMC3k run
-trains about 21,000 cells, so it would finish sooner but cost a little more.
+training image is about 15 GB. That fixed cost makes short runs dearer on Trainium; the
+break-even points are in [Cost compared with NVIDIA GPUs](#cost-compared-with-nvidia-gpus).
 
 **Measured on PBMC3k** (Geneformer V1-10M, 2,638 cells, 8 cell types, 80/10/10 split,
 inputs padded to 2048, fp32, batch 8 per device, learning rate 5e-5, seed 42; accuracy on the
 held-out validation split, n=263, disjoint from training; untrained accuracy 9.13% in every
 run):
 
-| Hardware | Optimizer steps × global batch | Cells trained | Validation accuracy | Cells/s | Cost per 1,000 cells (EC2 list price) |
-|---|---|---|---|---|---|
-| T4, `ml.g4dn.xlarge` (two runs) | 200 × 8 | 1,600 | 91.25% / 90.87% | 15.2 / 14.9 | $0.0096 |
-| Trainium, 1 NeuronCore | 200 × 8 | 1,600 | 90.87% | 28.5 | $0.0131 |
-| Trainium, 2 NeuronCores | 200 × 16 | 3,200 | 92.78% | 52.2 | $0.0071 |
+| Hardware | Optimizer steps × global batch | Cells trained | Validation accuracy | Cells/s |
+|---|---|---|---|---|
+| T4, `ml.g4dn.xlarge` (two runs) | 200 × 8 | 1,600 | 91.25% / 90.87% | 15.2 / 14.9 |
+| Trainium, 1 NeuronCore | 200 × 8 | 1,600 | 90.87% | 28.5 |
+| Trainium, 2 NeuronCores | 200 × 16 | 3,200 | 92.78% | 52.2 |
 
 The 2-core run trains twice as many cells in the same number of steps, which accounts for its
-higher accuracy. One validation cell is 0.38 percentage point. Prices used: $0.526/h for
-`ml.g4dn.xlarge` and $1.34/h for `ml.trn1.2xlarge`.
+higher accuracy. One validation cell is 0.38 percentage point.
+
+### Cost compared with NVIDIA GPUs
+
+Prices are SageMaker on-demand training prices in us-east-1, from the AWS price list published
+2026-11-30. They vary by Region and change over time, so check yours on
+[Amazon SageMaker pricing](https://aws.amazon.com/sagemaker/pricing/).
+
+| Instance | Accelerator | Price per hour | Ran Geneformer V1-10M here |
+|---|---|---|---|
+| `ml.g4dn.xlarge` | 1 × NVIDIA T4 (16 GB) | $0.736 | yes |
+| `ml.g5.xlarge` | 1 × NVIDIA A10G (24 GB) | $1.408 | no |
+| `ml.trn1.2xlarge` | 1 × Trainium (2 NeuronCores, 32 GB) | $1.540 | yes |
+| `ml.p4d.24xlarge` | 8 × NVIDIA A100 (40 GB each) | $25.25 | no |
+
+An hour of `ml.trn1.2xlarge` costs about twice an hour of the T4, but trains 3.4x as many cells.
+Per cell trained, at steady state:
+
+| Hardware | Cells/s | Cost per 1,000 cells | Relative to T4 |
+|---|---|---|---|
+| T4, `ml.g4dn.xlarge` | 15.2 | $0.0135 | 1.00x |
+| Trainium, 1 NeuronCore | 28.5 | $0.0150 | 1.12x |
+| Trainium, 2 NeuronCores | 52.2 | $0.0082 | **0.61x** |
+
+Each job also pays a fixed start-up cost before the per-cell rate applies: starting the
+instance, pulling the image and, on Trainium, compiling. From the billable time of the measured
+jobs, that is about 4 minutes on the T4 and about 15 minutes on Trainium with both cores. Total
+cost and time for a whole job, with the steady rates above added to those fixed costs:
+
+| Job | T4 time | T4 cost | Trainium (2 cores) time | Trainium (2 cores) cost |
+|---|---|---|---|---|
+| Measured: 200 steps (1,600 cells on T4, 3,200 on Trainium) | 6 min | $0.07 | 16 min | $0.40 |
+| Projected: 10 epochs of PBMC3k (21,100 cells) | 27 min | $0.33 | 21 min | $0.55 |
+| Projected: 1,000,000 cells | 18.3 h | $13.50 | 5.6 h | $8.57 |
+
+So Trainium finishes sooner once a job trains more than about **14,000 cells**, and costs less
+beyond about **62,000 cells**. For a small dataset like PBMC3k the T4 is the cheaper choice.
+Trainium pays off for large datasets, many epochs or many repeated runs.
+
+Limits of this comparison:
+
+- The projections assume the measured throughput holds for longer runs. They use Geneformer
+  V1-10M with inputs padded to 2048, fp32 and batch 8 per device; other presets, sequence
+  lengths and bf16 were not measured.
+- The A10G and A100 rows show price only. This README's GPU results use the A10G for V2-104M,
+  and V1-10M was not timed on it. At about 1.9x the T4's hourly price, an A10G needs about 1.9x
+  the T4's throughput to match its cost per cell.
+- The Trainium path needs a one-time tokenize job on a GPU image (about $0.07 on a T4 for
+  PBMC3k), not included above.
+- Spot pricing, Savings Plans and SageMaker's free tier are not included.
 
 ### One-time account setup
 
