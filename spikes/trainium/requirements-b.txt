@@ -1,0 +1,5 @@
+# Path B: plain PyTorch loop on torch-neuronx with our transformers 5.x pin. torch,
+# torch-neuronx and neuronx-cc come from the Neuron training image. Spike only: unhashed.
+transformers>=5.10,<6
+datasets>=5.0.1
+huggingface_hub

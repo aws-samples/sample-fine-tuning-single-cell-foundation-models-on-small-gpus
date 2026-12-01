@@ -1,0 +1,10 @@
+# Path A: Optimum Neuron trainer on transformers 4.57.x. Installed at job start by script mode.
+# Run on the pytorch-training-neuronx 2.8.0 / Neuron SDK 2.26.1 image: optimum-neuron 0.4.5
+# pins torch-neuronx 2.8.0, so that pair should match (inferred from the pins, untested).
+# torch, torch-neuronx and neuronx-cc come from the image. Spike only: unhashed on purpose.
+transformers~=4.57.1
+# datasets 5.x needs huggingface-hub>=1.31, which transformers 4.57 refuses, so Path A stays
+# on 4.x. 4.x cannot parse the 5.x dataset metadata; spike_train reads the Arrow file directly.
+datasets>=3,<5
+huggingface_hub
+optimum-neuron==0.4.5
