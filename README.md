@@ -558,7 +558,7 @@ The sections below document the underlying `launch.py` flags the wrapper forward
 
 > **SDK note:** `launch.py` targets the SageMaker **v2** Python SDK
 > (`from sagemaker.estimator import Estimator`). The v3 SDK restructured these modules;
-> install `sagemaker==2.219.0` (or any 2.x) in a clean environment. Run from a directory
+> install `sagemaker==2.257.7` (2.257.2 or later in the 2.x line) in a clean environment. Run from a directory
 > where the local `sagemaker/` folder does not shadow the installed SDK.
 >
 > **Credentials:** the SageMaker SDK's boto3 must resolve credentials directly. If a
@@ -707,9 +707,11 @@ alternative to CodeBuild.
 Geneformer V1-10M also fine-tunes on **AWS Trainium** (`ml.trn1.2xlarge`, one Trainium chip
 with two NeuronCores), using the repo's pinned `transformers` 5.x and no change to the model.
 This path is experimental: it runs through the scripts in [`spikes/trainium/`](spikes/trainium/),
-not through `scfm-ft` or `sagemaker/launch.py`, and only Geneformer V1-10M has been run on it.
-[`docs/TRAINIUM-SPIKE.md`](docs/TRAINIUM-SPIKE.md) has the full design, measurements and
-security notes.
+not through `scfm-ft` or `sagemaker/launch.py`. It covers Geneformer V1-10M and the scGPT
+`scgpt-human` classifier ([scGPT on Trainium](#scgpt-on-trainium)).
+[`docs/TRAINIUM-SPIKE.md`](docs/TRAINIUM-SPIKE.md) and
+[`docs/SCGPT-TRAINIUM-SPIKE.md`](docs/SCGPT-TRAINIUM-SPIKE.md) have the full designs,
+measurements and security notes.
 
 ### Why use Trainium
 
@@ -880,6 +882,27 @@ weights from Hugging Face at start. Use public or synthetic data only. The repo'
 does not have this exception; see the design doc's security gate before using this path with
 anything else.
 
+### scGPT on Trainium
+
+The `scgpt` package cannot be installed on the Neuron image (it requires torch below 2.2 and
+Python below 3.11), so [`spikes/trainium/spike_scgpt.py`](spikes/trainium/spike_scgpt.py) runs
+scGPT's model code copied unchanged from the scgpt 0.2.1 wheel, with the GPU backend's folds,
+gene selection and checkpoint loading. Tokenizing still happens on the GPU image.
+
+On PBMC3k with 5-fold cross-validation (same folds, seed 42, 10 epochs, 12 cells per optimizer
+step), scGPT on Trainium matches the T4, but the T4's FlashAttention path is about three times
+cheaper:
+
+| Hardware | Accuracy | Macro-F1 | 5-fold billable | Cost |
+|---|---|---|---|---|
+| T4 `ml.g4dn.xlarge`, FlashAttention fp16 | 0.933 ± 0.010 | 0.880 ± 0.034 | 2,769 s | $0.57 |
+| T4, standard attention fp32 | 0.934 ± 0.011 | 0.894 ± 0.036 | 15,753 s | $3.22 |
+| Trainium `ml.trn1.2xlarge`, bf16, 2 cores | 0.934 ± 0.012 | 0.892 ± 0.030 | 3,933 s | $1.68 |
+
+Prices are SageMaker on-demand training prices in us-east-1 (AWS price list of 2026-11-30). Use
+the T4 for scGPT; Trainium is the cheaper option only where FlashAttention is not available. The
+run steps are in [`spikes/trainium/README.md`](spikes/trainium/README.md#scgpt---path-scgpt).
+
 ### Trainium troubleshooting
 
 - **Accuracy 0.0 and every loss `NaN`, from the first step.** Attention ran as SDPA
@@ -1039,14 +1062,15 @@ scGPT_human/
   vocab.json      # gene vocabulary
 ```
 
-Download them (Google Drive → local), normalize the weight filename, and upload under
-a prefix in your training account. The launcher mounts that prefix as a channel and
-looks for a per-preset subdir under it (`scGPT_human/` for `scgpt-human`):
+Download them (Google Drive → local), normalize the weight filename, and upload them to
+the root of a bucket in your training account that holds nothing else. The launcher mounts
+that location as a channel and looks for a per-preset subdir under it (`scGPT_human/` for
+`scgpt-human`), so the bucket ends up with `SHA256SUMS` and `scGPT_human/` at its root:
 
 ```bash
 ACCT=123456789012; REGION=us-east-1             # your training account
 PROFILE=my-training-profile                       # AWS CLI profile for that account
-WEIGHTS_PREFIX=s3://scgpt-weights-$ACCT/scgpt     # will contain scGPT_human/...
+WEIGHTS_PREFIX=s3://scgpt-weights-$ACCT           # bucket root: SHA256SUMS + scGPT_human/...
 
 pip install gdown
 gdown --folder "<scGPT_human Google Drive folder URL>" -O weights/scGPT_human
@@ -1090,7 +1114,9 @@ the checkpoint resolves to `/opt/ml/input/data/weights/scGPT_human`. Change weig
 later by re-uploading to S3 — **no image rebuild**.
 
 ```bash
-IMAGE_URI=$ACCT.dkr.ecr.$REGION.amazonaws.com/scgpt-ft:latest
+# The newest b<N> tag (the build that passed the scan gate); `latest` no longer moves.
+source scripts/image_tag.sh
+IMAGE_URI=$ACCT.dkr.ecr.$REGION.amazonaws.com/scgpt-ft:$(newest_build_tag scgpt-ft $REGION $PROFILE)
 ROLE=arn:aws:iam::$ACCT:role/GeneformerSageMakerExecution
 
 python sagemaker/launch.py \
@@ -1252,6 +1278,20 @@ uv run pytest        # config, data, SageMaker entry, and pipeline-wiring tests
 The tests don't need a GPU or the model weights — they cover config validation,
 synthetic data generation, and the SageMaker entry-point/launcher wiring.
 
+Before you publish a copy of the repository (for example a fork that records your own runs),
+check it for account-specific details:
+
+```bash
+python scripts/check_public_tree.py --ref <branch> --extra-patterns <your private terms file>
+```
+
+It flags AWS account IDs other than the documentation examples, email addresses, paths in
+named home directories, access keys, private keys and `.threatmodel/` exports, and exits 1 if
+it finds any. Names private to your organisation go in the patterns file, one regular expression
+per line, kept outside the repository. `SCFM_PUBLIC_TREE=1 uv run pytest
+tests/test_check_public_tree.py` runs the same check on the current tree as a test
+(`SCFM_PRIVATE_PATTERNS=<file>` adds your patterns).
+
 ---
 
 ## Current limitations
@@ -1298,11 +1338,11 @@ synthetic data generation, and the SageMaker entry-point/launcher wiring.
 - **Single-instance training only.** No distributed/multi-GPU data parallelism is wired
   up for the GPU path; large presets rely on a single big instance. The experimental
   Trainium path runs data parallel across the two NeuronCores of one instance.
-- **Trainium is experimental and Geneformer V1-10M only.** It runs through
-  `spikes/trainium/`, not `scfm-ft`: no Geneformer `Classifier` (its evaluation hardcodes
-  CUDA), no scGPT, no QLoRA (bitsandbytes is CUDA-only), and V2 presets and bf16 are
-  untried. Its jobs need network access. See
-  [Fine-tuning on AWS Trainium](#fine-tuning-on-aws-trainium-experimental).
+- **Trainium is experimental.** It runs through `spikes/trainium/`, not `scfm-ft`, for
+  Geneformer V1-10M and the `scgpt-human` classifier only: no Geneformer `Classifier` (its
+  evaluation hardcodes CUDA), no QLoRA (bitsandbytes is CUDA-only), Geneformer V2 presets
+  untried, and scGPT limited to 3 cells per NeuronCore per micro-batch by memory. Its jobs need
+  network access. See [Fine-tuning on AWS Trainium](#fine-tuning-on-aws-trainium-experimental).
 - **PBMC3k labels are Louvain-derived**, not gold-standard annotations — fine for a
   benchmark, not a reference for biological conclusions.
 

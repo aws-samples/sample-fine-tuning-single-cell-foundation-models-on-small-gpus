@@ -119,3 +119,45 @@ price is unverified; check it before submitting.
   account admin makes, and it is the first thing to check if a Neuron job fails to start. Whether the AWS
   registry's own repository policy admits your account is unverified.
 - The launcher policy must allow `ml.trn1.2xlarge` (see the design doc's security gate).
+
+## scGPT (`--path scgpt`)
+
+The plan, baselines and success criteria are in
+[`docs/SCGPT-TRAINIUM-SPIKE.md`](../../docs/SCGPT-TRAINIUM-SPIKE.md). The scGPT script,
+`spike_scgpt.py`, runs scGPT's model code from `scgpt_vendor/` (copied unchanged from the scgpt
+0.2.1 wheel) on the Neuron image, where the `scgpt` package cannot be installed.
+
+1. **Tokens and a T4 baseline.** Run the normal scGPT job with `sagemaker/launch.py --backend
+   scgpt --num-crossval-splits 1` (see the README's scGPT section). Its model archive holds
+   `tokenized/<name>_scgpt.npz`; upload that file under your data prefix.
+2. **Package and run on Trainium.** The weights channel is the weights bucket root, as for the GPU
+   job (it holds `SHA256SUMS` and `scGPT_human/`); pin the manifest with its sha256:
+
+   ```bash
+   python spikes/trainium/launch_spike.py package --path scgpt --out spike-scgpt.tar.gz
+   python spikes/trainium/launch_spike.py run --path scgpt --cores 2 --job-name scgpt-trn-01 \
+     --role <execution role ARN> \
+     --image-uri 763104351884.dkr.ecr.<region>.amazonaws.com/pytorch-training-neuronx@sha256:<digest> \
+     --source-s3 s3://<data bucket>/<prefix>/spike-scgpt.tar.gz \
+     --data-s3 s3://<data bucket>/<prefix>/scgpt/ \
+     --weights-s3 s3://<weights bucket>/ --weights-manifest-sha256 <sha256 of SHA256SUMS> \
+     --output-s3 s3://<output bucket>/<output prefix>/ \
+     --batch-size 3 --grad-accum 2 --epochs 10 --max-steps 0 --num-crossval-splits 5 \
+     --dtype bf16 --max-runtime 7200
+   ```
+
+   `--batch-size 3 --grad-accum 2` on 2 cores gives 12 cells per optimizer step, the same as the
+   GPU backend's batch of 12. Start with `--max-steps 2 --debug-forward` to check the checkpoint
+   loads and the logits match CPU before a full run. A 5-fold run takes about 65 minutes.
+
+### scGPT troubleshooting
+
+- **`NCC_EOOM001 Maximum peak HBM usage ... exceeds HBM limit of 16.00GB` while compiling.** The
+  training step does not fit in one NeuronCore's memory. At `max_seq_len` 1200, 6 cells per core
+  in fp32 needs 16.7 GB. Use `--batch-size 3 --grad-accum 2`, which peaks at about 8 GB.
+- **`[F137] neuronx-cc was forcibly killed ... insufficient system memory`.** The compiler ran
+  out of the instance's 32 GiB of RAM, which both training processes share with it. This
+  happens at 6 cells per core in bf16. Use `--batch-size 3 --grad-accum 2`.
+- **The job restarts with "Repairing training cluster due to hardware failure".** Both errors
+  above are reported this way, and the job restarts until its cap. Stop it and read the first
+  log stream.

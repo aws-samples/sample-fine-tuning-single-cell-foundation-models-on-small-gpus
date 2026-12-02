@@ -219,8 +219,8 @@ Not part of the spike. Listed so the follow-up is scoped:
 ## Deferred
 
 - **scGPT.** Its image pins `torch` 2.0.1, `flash-attn` is CUDA-only (the repo already falls
-  back to vanilla attention) and the model code is custom. Revisit only after Geneformer
-  works.
+  back to vanilla attention) and the model code is custom. Planned separately in
+  [`SCGPT-TRAINIUM-SPIKE.md`](SCGPT-TRAINIUM-SPIKE.md).
 - **Compiled-graph (NEFF) cache in S3.** Loading a cached compiled graph is loading code,
   which T005 is meant to prevent. Do not add a shared cache. Each run compiles fresh.
 - **Inferentia serving.** Separate design and threat-model update if wanted.

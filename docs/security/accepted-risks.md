@@ -10,6 +10,8 @@ Closed entries stay here as a record.
 | AR-1 | transformers 4.46.3, fsspec 2024.9.0, datasets 3.1.0 (28 CVEs) | **Closed 2026-11-11**: fixed by upgrading |
 | AR-2 | Geneformer `pickle.load` of its dictionaries | Open |
 | AR-3 | CodeBuild `privilegedMode=true` | Open |
+| AR-4 | Training containers run as root | Open |
+| AR-5 | scGPT image: pillow, filelock, pytorch-lightning, datasets, fsspec, setuptools (about 75 advisories) | Open |
 
 AR-2 and AR-3 are not dependency CVEs, so no scanner ignore file is needed for them. If one is
 needed again, add an entry here first, then an `osv-scanner.toml` next to `uv.lock`
@@ -160,3 +162,32 @@ non-root image was not built or run.
 data out, the execution role stays limited to the prefixes in
 `docs/iam/sagemaker-execution-policy.json`, and no code is uploaded to the job. Review
 if SageMaker documents or tests a supported non-root training setup.
+
+## AR-5: scGPT image dependency pins (open)
+
+| | |
+|---|---|
+| Owner | Repository maintainers |
+| Accepted | 2026-12-02 (`pip-audit` 2.x against `sagemaker/requirements-scgpt*.txt`) |
+| Threats | T001, T004 |
+
+**Findings:** about 75 advisories in six packages of the scGPT image locks. `uv.lock`
+(the Geneformer image and the CLI), the training-toolkit locks and the launcher lock have
+none.
+
+| Package (locked) | Fixed in | Why it can't move | Why it doesn't apply |
+|---|---|---|---|
+| pillow 12.3.0 (about 45, via matplotlib) | 13.0.0 | 13.0 needs Python ≥3.11; the image is Python 3.10 | Pillow only saves the plots the job draws. No image file is ever opened or decoded. |
+| filelock 4.1.0 (17) | 4.2.1 | 4.2 needs Python ≥3.11 | Lock-file races, permission and Windows issues on a host shared with other users. The job is the only process in its container. |
+| pytorch-lightning 1.9.5 (6, via scvi-tools) | 2.3.3 to 2.6.6, some unfixed | `scgpt` 0.2.1 requires `scvi-tools<1.0`, which pins Lightning 1.x | The advisories are in the LightningApp server and `load_from_checkpoint`. Neither is used: no server runs, and scGPT checkpoints load with `torch.load(weights_only=True)`. |
+| datasets 2.21.0 (1) | 5.0.1 | `scgpt` 0.2.1 requires `datasets<3` | Path traversal in folder-based `load_dataset` builders; `load_dataset` is never called. |
+| fsspec 2024.6.1 (1) | 2026.6.0 | held by datasets 2.21 | Template injection in `ReferenceFileSystem`; no `reference://` URLs. |
+| setuptools 81.0.0 (2, build lock only) | 83.0.0 / 84.1.0 | `setuptools<82` keeps `pkg_resources`, which the flash-attn build imports | macOS/Windows sdist and egg-install issues; used only inside the Linux image build. |
+
+**Conditions that must stay true:** the scGPT job processes only `.h5ad`/`.loom` data and
+the weights channel, never image files; no code in this repository opens images with
+Pillow, calls `load_dataset`, uses `reference://` URLs, or loads a Lightning checkpoint
+(`tests/test_security_hardening.py` fails if any of these appears in `src/`, `sagemaker/`,
+`scripts/` or `spikes/`); S3-data jobs keep
+running under network isolation (T004). Review when the scGPT image moves off Python 3.10
+or off `scgpt` 0.2.1, and rescan the locks whenever they are regenerated.

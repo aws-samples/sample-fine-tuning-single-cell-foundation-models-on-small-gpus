@@ -30,19 +30,41 @@ HERE = Path(__file__).resolve().parent
 # Only these instance types: the spike target, and the T4 for the reference run. The
 # account's launcher policy enforces the same list.
 INSTANCE_TYPES = ("ml.trn1.2xlarge", "ml.g4dn.xlarge")
-MAX_RUNTIME_SECONDS = 3600
+# Default runtime cap per job, and the most --max-runtime may ask for. Two hours covers a
+# 10-epoch scGPT single split on Trainium (compile included); the launcher policy allows 12.
+DEFAULT_RUNTIME_SECONDS = 3600
+MAX_RUNTIME_SECONDS = 7200
 _DIGEST_URI = re.compile(r"^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com(?:\.cn)?/[^:@]+@sha256:[0-9a-f]{64}$")
-_PATHS = {"a": "requirements-a.txt", "b": "requirements-b.txt", "ref": "requirements-ref.txt"}
+_PATHS = {
+    "a": "requirements-a.txt",
+    "b": "requirements-b.txt",
+    "ref": "requirements-ref.txt",
+    "scgpt": "requirements-scgpt.txt",
+}
+_SCRIPTS = {"a": "spike_train.py", "b": "spike_train.py", "ref": "spike_train.py", "scgpt": "spike_scgpt.py"}
+_VENDOR = ("__init__.py", "model.py", "dsbn.py", "grad_reverse.py", "LICENSE", "SOURCE.json")
+# The repository's own manifest check (standard library only), shipped beside the scGPT script.
+_INTEGRITY = HERE.parent.parent / "src" / "scfm_ft" / "integrity.py"
+
+
+def archive_members(path: str) -> list[tuple[Path, str]]:
+    """(source file, name in the archive) for one path's source archive."""
+    if path not in _PATHS:
+        raise ValueError(f"path must be one of {sorted(_PATHS)}")
+    members = [(HERE / "spike_train.py", "spike_train.py"), (HERE / _PATHS[path], "requirements.txt")]
+    if path == "scgpt":
+        members.append((HERE / "spike_scgpt.py", "spike_scgpt.py"))
+        members.append((_INTEGRITY, "scfm_integrity.py"))
+        members += [(HERE / "scgpt_vendor" / f, f"scgpt_vendor/{f}") for f in _VENDOR]
+    return members
 
 
 def package(path: str, out: str) -> str:
-    """Write the source archive (spike_train.py + requirements.txt); return its sha256."""
-    if path not in _PATHS:
-        raise ValueError(f"path must be one of {sorted(_PATHS)}")
+    """Write the source archive (scripts, requirements.txt, vendored code); return its sha256."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        for src, name in (("spike_train.py", "spike_train.py"), (_PATHS[path], "requirements.txt")):
-            data = (HERE / src).read_bytes()
+        for src, name in archive_members(path):
+            data = src.read_bytes()
             info = tarfile.TarInfo(name)
             info.size = len(data)
             info.mtime = 0  # reproducible archive
@@ -59,13 +81,36 @@ def build_request(a: argparse.Namespace) -> dict:
         raise SystemExit("--image-uri must be an ECR URI pinned by digest (<registry>/<repo>@sha256:<64 hex>)")
     if not a.source_s3.startswith("s3://") or not a.data_s3.startswith("s3://") or not a.output_s3.startswith("s3://"):
         raise SystemExit("--source-s3, --data-s3 and --output-s3 must be s3:// URIs")
-    if a.cores != 1 and (a.path != "b" or a.instance_type != "ml.trn1.2xlarge"):
-        raise SystemExit("--cores 2 is only for Path B on ml.trn1.2xlarge (two NeuronCores)")
+    if a.cores != 1 and (a.path not in ("b", "scgpt") or a.instance_type != "ml.trn1.2xlarge"):
+        raise SystemExit("--cores 2 is only for Path B or scGPT on ml.trn1.2xlarge (two NeuronCores)")
+    if (a.path == "scgpt") != bool(a.weights_s3):
+        raise SystemExit("--weights-s3 is required for --path scgpt and only accepted there")
+    if a.weights_s3 and not a.weights_s3.startswith("s3://"):
+        raise SystemExit("--weights-s3 must be an s3:// URI")
+    if a.path == "scgpt" and a.instance_type != "ml.trn1.2xlarge":
+        raise SystemExit("--path scgpt runs on ml.trn1.2xlarge; the T4 baseline uses sagemaker/launch.py")
     if a.max_runtime > MAX_RUNTIME_SECONDS:
         raise SystemExit(f"--max-runtime is capped at {MAX_RUNTIME_SECONDS} seconds for the spike")
     if bool(a.subnets) != bool(a.security_group_ids):
         raise SystemExit("pass --subnets and --security-group-ids together, or neither")
 
+    if a.path == "scgpt":
+        args = {
+            "device": "xla",
+            "batch-size": a.batch_size,
+            "epochs": a.epochs,
+            "max-steps": a.max_steps,
+            "seed": a.seed,
+            "num-crossval-splits": a.num_crossval_splits,
+            "dtype": a.dtype,
+            "preset-dir": a.preset_dir,
+            "grad-accum": a.grad_accum,
+        }
+        if a.attn != "default":
+            args["attn"] = a.attn
+        if a.weights_manifest_sha256:
+            args["weights-manifest-sha256"] = a.weights_manifest_sha256
+        return _request(a, args)
     args = {
         "runner": "optimum" if a.path == "a" else "plain",
         "device": "cuda" if a.path == "ref" else "xla",
@@ -82,6 +127,10 @@ def build_request(a: argparse.Namespace) -> dict:
         args["group-column"] = a.group_column
     if a.model_dir:
         args["model-dir"] = a.model_dir
+    return _request(a, args)
+
+
+def _request(a: argparse.Namespace, args: dict) -> dict:
     container_args = [x for k, v in args.items() for x in (f"--{k}", str(v))]
     if a.debug_forward:
         container_args.append("--debug-forward")
@@ -97,7 +146,7 @@ def build_request(a: argparse.Namespace) -> dict:
     script = (
         f"mkdir -p /tmp/s;tar xzf /opt/ml/input/data/code/{archive} -C /tmp/s;"
         "grep -q '^[^#[:space:]]' /tmp/s/requirements.txt&&python3 -m pip install -q -r /tmp/s/requirements.txt;"
-        f'exec {run} /tmp/s/spike_train.py "$@"'
+        f'exec {run} /tmp/s/{_SCRIPTS[a.path]} "$@"'
     )
     if len(script) > 256:
         raise SystemExit("archive file name is too long for the 256-character entrypoint limit")
@@ -130,6 +179,13 @@ def build_request(a: argparse.Namespace) -> dict:
         # No Tags: the launcher policy does not grant sagemaker:AddTags, and a tagged request
         # is refused as a whole. The job name carries the purpose instead.
     }
+    if a.weights_s3:
+        req["InputDataConfig"].append(
+            {
+                "ChannelName": "weights",
+                "DataSource": {"S3DataSource": {"S3DataType": "S3Prefix", "S3Uri": a.weights_s3, "S3DataDistributionType": "FullyReplicated"}},
+            }
+        )
     if a.subnets:
         req["VpcConfig"] = {"SecurityGroupIds": a.security_group_ids, "Subnets": a.subnets}
     return req
@@ -151,7 +207,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     r.add_argument("--output-s3", required=True)
     r.add_argument("--region", default="us-east-1")
     r.add_argument("--instance-type", default="ml.trn1.2xlarge", choices=INSTANCE_TYPES)
-    r.add_argument("--max-runtime", type=int, default=MAX_RUNTIME_SECONDS)
+    r.add_argument(
+        "--max-runtime",
+        type=int,
+        default=DEFAULT_RUNTIME_SECONDS,
+        help=f"seconds before SageMaker stops the job (default {DEFAULT_RUNTIME_SECONDS}, at most {MAX_RUNTIME_SECONDS})",
+    )
     r.add_argument("--kms-key", default=None)
     r.add_argument("--subnets", nargs="*", default=None)
     r.add_argument("--security-group-ids", nargs="*", default=None)
@@ -171,6 +232,13 @@ def parse_args(argv=None) -> argparse.Namespace:
     r.add_argument("--attn", choices=["default", "eager", "sdpa"], default="default")
     r.add_argument("--cores", type=int, choices=[1, 2], default=1, help="NeuronCores to train on (data parallel)")
     r.add_argument("--debug-forward", action="store_true", help="log CPU-vs-device logits and the first NaN module")
+    g = r.add_argument_group("scGPT (--path scgpt)")
+    g.add_argument("--weights-s3", default=None, help="s3:// prefix of the scGPT weights (holds SHA256SUMS and scGPT_human/)")
+    g.add_argument("--weights-manifest-sha256", default="", help="expected sha256 of the weights SHA256SUMS")
+    g.add_argument("--preset-dir", default="scGPT_human")
+    g.add_argument("--num-crossval-splits", type=int, choices=[1, 5], default=1)
+    g.add_argument("--dtype", choices=["fp32", "bf16"], default="fp32")
+    g.add_argument("--grad-accum", type=int, default=1, help="micro-batches per optimizer step")
     r.add_argument("--submit", action="store_true", help="create the job (starts billing)")
     return p.parse_args(argv)
 

@@ -37,7 +37,18 @@ def test_every_launcher_requirement_is_pinned_exactly_and_hashed():
 def test_the_lock_pins_the_v2_sdk_and_boto3():
     names = {spec.split("==")[0].lower() for spec in _requirements()}
     assert {"sagemaker", "boto3"} <= names
-    assert "sagemaker==2.219.0" in _requirements()
+    assert "sagemaker==2.257.7" in _requirements()
+
+
+def test_the_lock_avoids_the_known_sdk_and_protobuf_advisories():
+    # sagemaker < 2.257.2 and protobuf < 5.29.6 have published advisories (see the .in file).
+    pins = dict(spec.split(";")[0].split("==", 1) for spec in _requirements() if "==" in spec)
+
+    def version(name):
+        return tuple(int(p) for p in pins[name].split("."))
+
+    assert (2, 257, 2) <= version("sagemaker") < (3,)
+    assert version("protobuf") >= (5, 29, 6)
 
 
 def test_the_lock_has_no_urls_or_local_paths():

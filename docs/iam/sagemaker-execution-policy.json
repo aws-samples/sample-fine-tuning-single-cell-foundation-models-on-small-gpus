@@ -6,7 +6,7 @@
       "Effect": "Allow",
       "Action": "s3:GetObject",
       "Resource": [
-        "arn:aws:s3:::scgpt-weights-ACCOUNT_ID/scgpt/*",
+        "arn:aws:s3:::scgpt-weights-ACCOUNT_ID/*",
         "arn:aws:s3:::DATA_BUCKET/DATA_PREFIX/*"
       ]
     },
@@ -18,11 +18,10 @@
       "Condition": {"StringLike": {"s3:prefix": ["scfm-ft/*"]}}
     },
     {
-      "Sid": "ListWeightsPrefix",
+      "Sid": "ListWeightsBucket",
       "Effect": "Allow",
       "Action": "s3:ListBucket",
-      "Resource": "arn:aws:s3:::scgpt-weights-ACCOUNT_ID",
-      "Condition": {"StringLike": {"s3:prefix": ["scgpt/*"]}}
+      "Resource": "arn:aws:s3:::scgpt-weights-ACCOUNT_ID"
     },
     {
       "Sid": "ListDataPrefix",

@@ -1,0 +1,15 @@
+{
+  "package": "scgpt",
+  "version": "0.2.1",
+  "wheel": "scgpt-0.2.1-py3-none-any.whl",
+  "wheel_sha256": "a0b819c60c39bc96b35c529f527afaf538b4c7eb350fe7593bd09760c6d5cc57",
+  "wheel_url": "https://pypi.org/project/scgpt/0.2.1/#files",
+  "licence": "MIT (LICENSE in this directory, copied from the wheel)",
+  "note": "Files are copied unchanged from scgpt/model/ in the wheel; their sha256 here matches the wheel's RECORD.",
+  "files": {
+    "model.py": "5c31e5c52f3be338c40a495bf11d38c52429b7e5bf239e9fa35c6417b1d647e8",
+    "dsbn.py": "666e443b530b8f4c7a26759c18b2c3125d96bb8ae55b7d91f26599ae7f84fb9b",
+    "grad_reverse.py": "506b0adb351b1dc50f5778434b6c4a553cd18d23a6100add62fdbf2791764ad6",
+    "LICENSE": "1ceeacbed51e2890187425547bc2efd16c1b7ad45189b7dfb21e83a45a2e9d9e"
+  }
+}

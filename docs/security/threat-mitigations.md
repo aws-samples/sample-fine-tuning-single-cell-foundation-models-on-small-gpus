@@ -171,7 +171,10 @@ account ID, KMS key IDs, build IDs and some role names are replaced with placeho
   CDK deploy role lacks. Found on the way: the bucket holds `scGPT_human/` at its root, not under
   `scgpt/` as the README and `sagemaker-execution-policy.json` assume (the live `ScgptWeightsRead`
   allows reads on the whole bucket), and it has no `SHA256SUMS`, so a `weights` channel would be
-  refused until one is written and pinned. No job has read the re-encrypted weights yet.
+  refused until one is written and pinned. No job has read the re-encrypted weights yet. (Later the
+  same day the README and `sagemaker-execution-policy.json` were changed to the bucket-root layout;
+  the execution policy now reads and lists the whole weights bucket, the one exception to its
+  prefix-scoping test.)
 - **Weights manifest and pin** (2026-11-18, account admin in CloudShell). Each of the four objects
   was streamed out of `scgpt-weights-111122223333` (decrypted with the weights key) through
   `sha256sum`, and `SHA256SUMS` was written at the bucket root in the format `write_sha256sums`
@@ -400,6 +403,9 @@ the launcher policy's instance-type deny blocks for the launching role but not f
 budget `scfm-sagemaker-monthly` has the three alerts (actual 80%, actual 100%, forecast 100%). No
 alert has fired yet. `describe-budget` read back the limit (500.0 USD) and the cost filter
 (`Service: Amazon SageMaker`).
+**Launcher policy deleted and restored** (2026-12-02). `ScfmLauncher` was found missing from the
+launching role; who deleted it is not known yet. It was restored and read back. See T24 under
+"Trainium spike path and the launcher policy".
 
 ## Threats with conditions or account steps
 
@@ -419,6 +425,37 @@ alert has fired yet. `describe-budget` read back the limit (500.0 USD) and the c
 | T017 launcher venv supply chain | `scripts/do-fine-tuning-job.sh` installs the launcher venv only from `scripts/requirements-launcher.txt` with `--require-hashes` (no `pip install --upgrade pip`, no bare `boto3`). A venv built from a different lock is recreated. Regenerate the lock with the command in `requirements-launcher.in`. | Fresh and stale-venv bootstrap run on a copy of the repo; `launch.py` imports from the locked venv; unit tests on the lock and the script | The first run recreates your existing `.sm-launcher`. Use short-lived credentials for the launcher session |
 | T018 code tarball runs as root | `launch.py` passes no `entry_point`, `source_dir`, `dependencies` or `git_config`, so the SDK uploads no code and the job runs the `sm_entry.py` baked into the image (`SAGEMAKER_PROGRAM`). The execution role no longer has read access to a code prefix. | The real SDK 2.219.0 stages nothing and sets no `sagemaker_submit_directory` or `sagemaker_program` (test; run where the SDK is importable). The training toolkit source (5.1.4) reads `SAGEMAKER_PROGRAM` from the environment and defaults the code directory to `/opt/ml/code`. A V1-10M job ran with this change and completed (below). | Delete the old `scfm-ft/code/` objects |
 | T019 over-broad upload | Nothing under `sagemaker/` is uploaded any more | Same test | None |
+
+## Trainium spike path and the launcher policy (2026-12-02)
+
+The threat model was updated on 2026-12-02 for `main` at `e17186c`. It adds the Trainium spike path
+(`spikes/trainium/`) and the launcher-policy deletion found that day. The spike is the one place that
+breaks two production rules on purpose: `launch_spike.py` delivers code as an S3 input channel run by
+an overridden `ContainerEntrypoint`, and it sets `EnableNetworkIsolation=false` so the job can
+`pip install` its requirements and download Geneformer. T018 and T019 still hold for
+`sagemaker/launch.py`.
+
+| Threat | In the repository | Account state | Before spikes run again |
+|---|---|---|---|
+| T21 spike archive replaced | Archive built from a fixed file list with fixed mtime and mode; its sha256 is printed but **not checked** by the launcher or the job | `ml.trn1.2xlarge` is not in the `ScfmLauncher` allowlist, so Trainium spikes are refused. `--path ref` on `ml.g4dn.xlarge` is still allowed | Check the archive hash in the entrypoint before `tar` (M025) |
+| T22 unhashed pip install in the job | Requirements are unhashed and mostly unpinned on purpose; the Neuron DLC image is pulled by digest | Same | Hash-lock the requirements or bake them into a scanned image (M028) |
+| T23 network-enabled job with the main role | The job runs with the main execution role, whose template reads all of `train/` | Live `scfm-s3-data` scope not re-read | Use a spike role limited to `train/spike/` (M027) |
+| T24 launcher policy deleted or replaced (**Open**) | `docs/iam/sagemaker-launcher-policy.json` is a template only; no versioned copy of the applied policy and no drift check | Found deleted after 17:35 UTC by an unknown principal; restored from the 2026-11-30 copy and read back (9 statements, GPU-only allowlist). The deletion failed closed: the role had no SageMaker access | Find the `DeleteRolePolicy` event in CloudTrail and check whether `scfm-audit-alerts` emailed (M032); keep a reviewed copy and compare the live policy to it (M033) |
+| T25 temporary grants left behind (Mitigated) | Both grants and their revert are listed in [`../TRAINIUM-SPIKE.md`](../TRAINIUM-SPIKE.md) | Read back: allowlist without trn1; `ScfmNeuronImagePullSpike` absent (it was already gone when the admin went to delete it); execution role has six inline policies | None |
+| T26 vendored scGPT code changed | `SOURCE.json` records the wheel and file hashes; a test checks the files against it and pins the wheel hash | Not applicable | Optional: pin the per-file hashes in the test (M031) |
+| T27 spike data altered | No manifest for the spike data; result checked against the T4 run | Not applicable | None |
+| T28 internal identifiers published | `scripts/check_public_tree.py` with tests | No GitHub release prepared | Run it on the publish ref with the private patterns file before any release |
+
+CloudTrail lookup for T24 (account admin; the launch role cannot call `LookupEvents`):
+
+```sh
+aws cloudtrail lookup-events --region us-east-1 \
+  --lookup-attributes AttributeKey=EventName,AttributeValue=DeleteRolePolicy \
+  --start-time 2026-11-30T00:00:00Z \
+  --query 'Events[].{t:EventTime,who:Username,ev:CloudTrailEvent}' --output json
+```
+
+The same lookup with `ScfmNeuronImagePullSpike` in mind shows who deleted that policy too.
 
 The tarball was already ignored by toolkit 5.1.4 whenever `/opt/ml/code` is not empty (it
 is, in both images), but the Geneformer image used to install `sagemaker-training` unpinned

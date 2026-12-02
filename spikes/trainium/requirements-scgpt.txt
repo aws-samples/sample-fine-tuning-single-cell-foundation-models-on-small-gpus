@@ -1,0 +1,6 @@
+# scGPT on Neuron: the vendored scGPT model code (scgpt_vendor/) needs only torch, numpy and
+# tqdm; the spike script adds scikit-learn for folds and metrics. torch, torch-neuronx and
+# neuronx-cc come from the Neuron training image. The scgpt package itself is NOT installed.
+# Spike only: unhashed on purpose.
+scikit-learn
+tqdm

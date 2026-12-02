@@ -211,7 +211,7 @@ def test_launcher_policy_scopes_passrole_to_one_role_and_service():
 
 
 def test_launcher_policy_lets_the_sdk_find_the_default_bucket():
-    # launch.py calls Session.default_bucket(). SageMaker SDK 2.219.0 then calls HeadBucket on
+    # launch.py calls Session.default_bucket(). The v2 SageMaker SDK then calls HeadBucket on
     # sagemaker-REGION-ACCOUNT_ID (s3:ListBucket), twice; boto3 ignores a denied ListBuckets.
     # Without s3:ListBucket every launch fails before CreateTrainingJob.
     stmt = next(s for s in _statements("sagemaker-launcher-policy.json") if s["Sid"] == "FindTheDefaultBucket")

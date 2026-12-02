@@ -79,6 +79,8 @@ packages = ["src/scfm_ft"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+# Third-party code copied unchanged from the scgpt wheel (see its SOURCE.json); keep it byte-identical.
+extend-exclude = ["spikes/trainium/scgpt_vendor"]
 
 [tool.ruff.lint]
 # B008: typer.Option(...) in argument defaults is the required Typer idiom.

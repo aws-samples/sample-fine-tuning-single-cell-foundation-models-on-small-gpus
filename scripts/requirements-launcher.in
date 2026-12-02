@@ -7,10 +7,13 @@
 # is installed from the hash-locked requirements-launcher.txt (--require-hashes).
 #
 # The v2 SageMaker SDK is required: the v3 SDK dropped sagemaker.estimator, which
-# sagemaker/launch.py imports.
+# sagemaker/launch.py imports. 2.257.2 is the first 2.x release without the advisories
+# for Pipelines, ModelBuilder and the remote-function HMAC key (the launcher uses none of
+# them). protobuf>=5.29.6 fixes a json_format.ParseDict denial of service.
 #
 # Regenerate requirements-launcher.txt after changing this file:
 #   uv pip compile scripts/requirements-launcher.in --universal --python-version 3.11 \
 #       --generate-hashes -o scripts/requirements-launcher.txt
-sagemaker==2.219.0
+sagemaker==2.257.7
 boto3
+protobuf>=5.29.6

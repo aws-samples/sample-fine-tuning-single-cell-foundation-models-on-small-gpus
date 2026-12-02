@@ -214,6 +214,21 @@ def test_execution_policy_s3_writes_are_limited_to_job_output():
     assert "arn:aws:s3:::sagemaker-REGION-ACCOUNT_ID/*" not in reads
 
 
+def test_execution_policy_reads_the_weights_bucket_root():
+    # The scGPT weights channel is the bucket root (SHA256SUMS and scGPT_human/ at the top, as
+    # the README uploads them), so the job must read and list there, not under a sub-prefix.
+    policy = json.loads((ROOT / "docs" / "iam" / "sagemaker-execution-policy.json").read_text())
+    by_sid = {st["Sid"]: st for st in policy["Statement"]}
+    assert "arn:aws:s3:::scgpt-weights-ACCOUNT_ID/*" in by_sid["ReadInputsAndWeights"]["Resource"]
+    listing = by_sid["ListWeightsBucket"]
+    assert listing["Action"] == "s3:ListBucket"
+    assert listing["Resource"] == "arn:aws:s3:::scgpt-weights-ACCOUNT_ID"
+    assert "Condition" not in listing
+    readme = (ROOT / "README.md").read_text()
+    assert "WEIGHTS_PREFIX=s3://scgpt-weights-$ACCT " in readme
+    assert "scgpt-ft:latest" not in readme
+
+
 def test_sm_entry_has_no_fixed_tmp_path():
     src = (ROOT / "sagemaker" / "sm_entry.py").read_text()
     assert '"/tmp/' not in src
@@ -230,9 +245,14 @@ def test_no_untrusted_model_or_data_loading_paths_in_project_code():
         "resume_from_checkpoint": "Trainer rng_state torch.load (CVE-2026-1839)",
         "load_dataset(": "folder-builder file_name traversal (CVE-2026-66007)",
         "reference://": "fsspec ReferenceFileSystem (CVE-2026-104851)",
+        # AR-5: the scGPT image keeps pillow 12.3, pytorch-lightning 1.9.5 and datasets 2.21.
+        "from PIL": "Pillow image decoders (AR-5)",
+        "import PIL": "Pillow image decoders (AR-5)",
+        "load_from_checkpoint": "Lightning checkpoint deserialization (AR-5)",
+        "LightningApp": "Lightning app server (AR-5)",
     }
     hits = []
-    for top in ("src", "sagemaker", "scripts"):
+    for top in ("src", "sagemaker", "scripts", "spikes"):
         for p in (ROOT / top).rglob("*.py"):
             text = p.read_text()
             hits += [f"{p.relative_to(ROOT)}: {pat} ({why})" for pat, why in forbidden.items() if pat in text]
@@ -242,21 +262,32 @@ def test_no_untrusted_model_or_data_loading_paths_in_project_code():
 def test_accepted_risk_register_is_linked_and_ar1_is_closed():
     doc = (ROOT / "docs" / "security" / "accepted-risks.md").read_text()
     assert re.search(r"\| AR-1 \|[^\n]*\*\*Closed 2026-11-11\*\*", doc)
+    assert re.search(r"\| AR-5 \|[^\n]*\| Open \|", doc) and "## AR-5:" in doc
     assert "docs/security/accepted-risks.md" in (ROOT / "README.md").read_text()
 
 
 def test_execution_policy_s3_reads_and_lists_are_prefix_scoped():
+    # One exception: the scGPT weights bucket is dedicated to the weights channel, which is the
+    # bucket root (README), so the job reads and lists the whole bucket. Writes there need the
+    # weights key and alert, and the job refuses any file its pinned SHA256SUMS does not list.
+    whole_bucket_ok = {"scgpt-weights-ACCOUNT_ID"}
     policy = json.loads((ROOT / "docs" / "iam" / "sagemaker-execution-policy.json").read_text())
     for st in policy["Statement"]:
         acts = st["Action"] if isinstance(st["Action"], list) else [st["Action"]]
         resources = st["Resource"] if isinstance(st["Resource"], list) else [st["Resource"]]
+        if "s3:PutObject" in acts:
+            assert not any(arn.split(":::", 1)[1].split("/", 1)[0] in whole_bucket_ok for arn in resources), st["Sid"]
         if "s3:GetObject" in acts or "s3:PutObject" in acts:
             for arn in resources:
+                bucket, key = arn.split(":::", 1)[1].split("/", 1)
+                if bucket in whole_bucket_ok and "s3:PutObject" not in acts:
+                    continue
                 # arn:aws:s3:::<bucket>/<prefix>/* -- never a whole bucket (<bucket>/*).
-                key = arn.split(":::", 1)[1].split("/", 1)[1]
                 assert key != "*" and key.endswith("/*"), f"{st['Sid']}: whole-bucket grant {arn}"
         if "s3:ListBucket" in acts:
             assert len(resources) == 1, f"{st['Sid']}: one bucket per list statement"
+            if resources[0].split(":::", 1)[1] in whole_bucket_ok:
+                continue
             prefixes = st["Condition"]["StringLike"]["s3:prefix"]
             assert prefixes and all(p.endswith("/*") and p != "/*" for p in prefixes), st["Sid"]
 

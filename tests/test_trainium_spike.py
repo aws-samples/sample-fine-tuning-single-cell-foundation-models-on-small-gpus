@@ -125,7 +125,7 @@ def test_path_a_uses_the_optimum_runner_and_ref_uses_cuda():
     "bad",
     [
         {"image_uri": "123456789012.dkr.ecr.us-east-1.amazonaws.com/neuron-spike:latest"},
-        {"max_runtime": 7200},
+        {"max_runtime": 7201},
         {"source_s3": "https://example.com/x.tar.gz"},
         {"subnets": "subnet-1"},  # without security groups
     ],
